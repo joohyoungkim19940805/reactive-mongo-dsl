@@ -26,8 +26,7 @@ class MongoDocumentUpdateApplierTest {
 		UpdateDescription description = new UpdateDescription(
 			List.of( "profile.legacy" ),
 			updated,
-			List.of( new TruncatedArray( "tags", 2 ) ),
-			new BsonDocument()
+			List.of( new TruncatedArray( "tags", 2 ) )
 		);
 
 		var result = MongoDocumentUpdateApplier.apply( source, description );
@@ -41,19 +40,7 @@ class MongoDocumentUpdateApplierTest {
 	}
 
 	@Test
-	void dottedChangesWithoutPathMetadataRequireLookupEvenForNewFields() {
-		Document source = new Document( "bid", new Document( "price", 100 ) );
-		for (UpdateDescription change : List.of(
-			new UpdateDescription( List.of(), BsonDocument.parse( "{'bid.price': 200}" ) ),
-			new UpdateDescription( List.of( "bid.price" ), new BsonDocument() ),
-			new UpdateDescription( List.of(), new BsonDocument(), List.of( new TruncatedArray( "bid.items", 1 ) ) )
-		)) {
-			assertFalse( MongoDocumentUpdateApplier.apply( source, change ).applied() );
-		}
-	}
-
-	@Test
-	void fallsBackWhenMongoReportsDisambiguatedUpdatePaths() {
+	void appliesExplicitNumericObjectKeyWhenItMatchesTheSnapshot() {
 
 		Document source = new Document( "_id", "1" )
 			.append( "a", new Document( "0", "before" ) );
@@ -66,13 +53,50 @@ class MongoDocumentUpdateApplierTest {
 		);
 
 		var result = MongoDocumentUpdateApplier.apply( source, description );
-		assertFalse( result.applied() );
+		assertTrue( result.applied() );
+		assertEquals( "after", result.document().get( "a", Document.class ).getString( "0" ) );
 		assertEquals( "before", source.get( "a", Document.class ).getString( "0" ) );
 
 	}
 
 	@Test
-	void fallsBackForNumericUpdatePathsInsteadOfGuessingArraySemantics() {
+	void appliesTheSameNumericPathToObjectsAndArrays() {
+		Document item = new Document( "price", 100 ).append( "old", true );
+		for (Document source : List.of(
+			new Document( "items", new Document( "0", item ) ),
+			new Document( "items", List.of( item ) )
+		)) {
+			var change = new UpdateDescription( List.of( "items.0.old" ), BsonDocument.parse( "{'items.0.price': 200}" ) );
+			var result = MongoDocumentUpdateApplier.apply( source, change );
+			assertTrue( result.applied() );
+			var updated = new Document( "price", 200 );
+			assertEquals( source.get( "items" ) instanceof List<?> ? List.of( updated ) : new Document( "0", updated ), result.document().get( "items" ) );
+			assertEquals( 100, item.getInteger( "price" ) );
+			assertTrue( item.containsKey( "old" ) );
+		}
+	}
+
+	@Test
+	void incompatibleNumericPathCannotOverwriteTheSnapshot() {
+		var update = BsonDocument.parse( "{'items.0.price': 200}" );
+		var change = new UpdateDescription( List.of(), update );
+		assertFalse( MongoDocumentUpdateApplier.apply( new Document(), change ).applied() );
+		assertFalse( MongoDocumentUpdateApplier.apply( new Document( "items", List.of() ), change ).applied() );
+		var metadata = new UpdateDescription( List.of(), update, List.of(), BsonDocument.parse( "{'items.0.price':['items','0','price']}" ) );
+		assertFalse( MongoDocumentUpdateApplier.apply( new Document( "items", List.of( new Document( "price", 100 ) ) ), metadata ).applied() );
+	}
+
+	@Test
+	void nullUpdatePreservesArrayPositions() {
+		var source = new Document( "items", List.of( "a", "b" ) );
+		var change = new UpdateDescription( List.of(), BsonDocument.parse( "{'items.0': null}" ) );
+		var result = MongoDocumentUpdateApplier.apply( source, change );
+		assertTrue( result.applied() );
+		assertEquals( java.util.Arrays.asList( null, "b" ), result.document().get( "items" ) );
+	}
+
+	@Test
+	void removedArrayIndexRequiresLookupWithoutShiftingElements() {
 
 		Document source = new Document( "_id", "1" )
 			.append( "items", new java.util.ArrayList<>( List.of( "a", "b" ) ) );

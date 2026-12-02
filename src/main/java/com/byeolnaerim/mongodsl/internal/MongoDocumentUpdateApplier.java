@@ -1,12 +1,11 @@
 package com.byeolnaerim.mongodsl.internal;
 
 
-import java.util.ArrayList;
-import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.bson.BsonValue;
 import org.bson.Document;
 import com.mongodb.client.model.changestream.TruncatedArray;
 import com.mongodb.client.model.changestream.UpdateDescription;
@@ -37,38 +36,38 @@ public final class MongoDocumentUpdateApplier {
 	public static ApplyResult apply(
 		Document source, UpdateDescription description
 	) {
-		Set<String> fields = changedFields( description );
 		if (source == null || description == null)
-			return new ApplyResult( false, source, fields );
-		var paths = description.getDisambiguatedPaths();
-		// An empty map confirms ordinary paths. Without metadata, a dot may be part of a literal key.
-		if (paths != null && ! paths.isEmpty())
-			return new ApplyResult( false, source, fields );
-		for (String field : fields) {
-			if ((paths == null && field.contains( "." )) || containsNumericPathSegment( field ))
-				return new ApplyResult( false, source, fields );
-		}
+			return new ApplyResult( false, source, changedFields( description ) );
+		// Without path metadata, interpret bid.price as a nested field. A literal key named
+		// "bid.price" is ambiguous here; looking it up would require a read for every dotted update.
+		// For items.0.price, use "0" as a key in a document and as an index in an array.
 		Document copy = MongoDocumentSupport.copy( source );
 		try {
+			var paths = description.getDisambiguatedPaths();
+			if (paths != null) {
+				for (var path : paths.entrySet())
+					if (! matchesSnapshotPath( copy, path.getKey(), path.getValue() ))
+						return new ApplyResult( false, source, changedFields( description ) );
+			}
 			if (description.getUpdatedFields() != null) {
 				Document updates = MongoBsonSupport.toDocument( description.getUpdatedFields() );
 				for (Map.Entry<String, Object> entry : updates.entrySet())
 					if (! setPath( copy, entry.getKey(), MongoDocumentSupport.copyValue( entry.getValue() ) ))
-						return new ApplyResult( false, source, fields );
+						return new ApplyResult( false, source, changedFields( description ) );
 			}
 			if (description.getRemovedFields() != null) {
 				for (String field : description.getRemovedFields())
 					if (! removePath( copy, field ))
-						return new ApplyResult( false, source, fields );
+						return new ApplyResult( false, source, changedFields( description ) );
 			}
 			if (description.getTruncatedArrays() != null) {
 				for (TruncatedArray truncated : description.getTruncatedArrays())
 					if (! truncateArray( copy, truncated.getField(), truncated.getNewSize() ))
-						return new ApplyResult( false, source, fields );
+						return new ApplyResult( false, source, changedFields( description ) );
 			}
-			return new ApplyResult( true, copy, fields );
+			return new ApplyResult( true, copy, changedFields( description ) );
 		} catch (RuntimeException ignored) {
-			return new ApplyResult( false, source, fields );
+			return new ApplyResult( false, source, changedFields( description ) );
 		}
 	}
 
@@ -135,7 +134,7 @@ public final class MongoDocumentUpdateApplier {
 			if (current instanceof List<?> list && isArrayIndex( segment )) {
 				int index = Integer.parseInt( segment );
 				if (index < 0 || index >= list.size())
-					return true;
+					return false;
 				current = list.get( index );
 				continue;
 			}
@@ -146,15 +145,7 @@ public final class MongoDocumentUpdateApplier {
 			currentDocument.remove( terminal );
 			return true;
 		}
-		if (current instanceof List<?> list && isArrayIndex( terminal )) {
-			int index = Integer.parseInt( terminal );
-			if (index < 0 || index >= list.size())
-				return true;
-			@SuppressWarnings("unchecked")
-			List<Object> mutable = (List<Object>) list;
-			mutable.remove( index );
-			return true;
-		}
+		// A removed field is not an instruction to shift array elements.
 		return false;
 	}
 
@@ -192,24 +183,36 @@ public final class MongoDocumentUpdateApplier {
 		return current;
 	}
 
-	private static boolean containsNumericPathSegment(
-		String path
+	private static boolean matchesSnapshotPath(
+		Document document, String path, BsonValue components
 	) {
-		if (path == null || path.isBlank())
+		String[] segments = path.split( "\\." );
+		if (! components.isArray() || components.asArray().size() != segments.length)
 			return false;
-		for (String segment : path.split( "\\." ))
-			if (isArrayIndex( segment ))
-				return true;
-		return false;
+		Object current = document;
+		for (int i = 0; i < segments.length; i++) {
+			BsonValue component = components.asArray().get( i );
+			if (current instanceof Document parent && component.isString() && component.asString().getValue().equals( segments[i] )) {
+				current = parent.get( segments[i] );
+			} else if (current instanceof List<?> parent && component.isInt32()) {
+				int index = component.asInt32().getValue();
+				if (index < 0 || index >= parent.size() || ! Integer.toString( index ).equals( segments[i] ))
+					return false;
+				current = parent.get( index );
+			} else {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	private static boolean isArrayIndex(
 		String value
 	) {
-		if (value == null || value.isEmpty())
+		if (value == null || value.isEmpty() || (value.length() > 1 && value.charAt( 0 ) == '0'))
 			return false;
 		for (int i = 0; i < value.length(); i++)
-			if (! Character.isDigit( value.charAt( i ) ))
+			if (value.charAt( i ) < '0' || value.charAt( i ) > '9')
 				return false;
 		return true;
 	}

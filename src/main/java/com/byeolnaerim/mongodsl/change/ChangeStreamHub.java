@@ -19,7 +19,6 @@ import org.bson.conversions.Bson;
 import com.byeolnaerim.mongodsl.spi.MongoExecutionContext;
 import com.byeolnaerim.mongodsl.state.ReactiveMongoDslStateStore;
 import com.byeolnaerim.mongodsl.state.ReactiveMongoDslStateStoreMetadata;
-import com.mongodb.MongoCommandException;
 import com.mongodb.client.model.Aggregates;
 import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.changestream.ChangeStreamDocument;
@@ -369,9 +368,7 @@ public final class ChangeStreamHub implements AutoCloseable {
 					)
 			)
 			.cache();
-		Mono<Integer> maxWireVersion = Mono.from( database.runCommand( new Document( "hello", 1 ) ) )
-			.map( hello -> hello.get( "maxWireVersion" ) instanceof Number version ? version.intValue() : 0 )
-			.defaultIfEmpty( 0 ).onErrorReturn( 0 ).cache();
+		Mono<ChangeStreamDocumentMode> effectiveDocumentMode = resolveDocumentMode( database ).cache();
 
 		Flux<ChangeStreamDocument<Document>> source = Flux
 			.defer(
@@ -379,14 +376,9 @@ public final class ChangeStreamHub implements AutoCloseable {
 					.zip(
 						checkpointStore.load( scope ).defaultIfEmpty( new BsonDocument() ),
 						excludedCollections( executionContext, database ),
-						initialOperationTime,
-						maxWireVersion
+						initialOperationTime
 					)
-					.flatMapMany( tuple -> {
-						int wireVersion = tuple.getT4();
-						// MongoDB 6.1+ can disambiguate literal dotted keys in update events.
-						return createPublisher( database, tuple.getT1(), tuple.getT2(), tuple.getT3(), wireVersion, wireVersion >= 18 );
-					} )
+					.flatMapMany( tuple -> effectiveDocumentMode.flatMapMany( mode -> createPublisher( database, tuple.getT1(), tuple.getT2(), tuple.getT3(), mode ) ) )
 			)
 			.bufferTimeout( INTERNAL_BATCH_SIZE, INTERNAL_BATCH_WINDOW )
 			.filter( events -> ! events.isEmpty() )
@@ -556,20 +548,41 @@ public final class ChangeStreamHub implements AutoCloseable {
 
 	}
 
+	private Mono<ChangeStreamDocumentMode> resolveDocumentMode(
+		MongoDatabase database
+	) {
+
+		if (documentMode != ChangeStreamDocumentMode.AUTO)
+			return Mono.just( documentMode );
+
+		/* fullDocument/fullDocumentBeforeChange WHEN_AVAILABLE are server 6.0+ features.
+		 * The hello command is safe for ordinary clients and exposes maxWireVersion; 17 is
+		 * MongoDB 6.0's wire version. If capability probing itself fails, preserve the old
+		 * delta-only stream instead of turning an optional optimization into an outage. */
+		return Mono
+			.from( database.runCommand( new Document( "hello", 1 ) ) )
+			.map( hello -> {
+				Object value = hello.get( "maxWireVersion" );
+				return value instanceof Number number && number.intValue() >= 17
+					? ChangeStreamDocumentMode.POST_IMAGE_WHEN_AVAILABLE
+					: ChangeStreamDocumentMode.DELTA;
+
+			} )
+			.defaultIfEmpty( ChangeStreamDocumentMode.DELTA )
+			.onErrorReturn( ChangeStreamDocumentMode.DELTA );
+
+	}
+
 	private Flux<ChangeStreamDocument<Document>> createPublisher(
-		MongoDatabase database, BsonDocument resumeToken, Set<String> excludedCollections, BsonTimestamp initialOperationTime, int maxWireVersion, boolean expanded
+		MongoDatabase database, BsonDocument resumeToken, Set<String> excludedCollections, BsonTimestamp initialOperationTime, ChangeStreamDocumentMode effectiveDocumentMode
 	) {
 
 		List<Bson> pipeline = new ArrayList<>();
-		if (expanded) {
-			// Request path metadata without delivering extra DDL events to existing subscribers.
-			pipeline.add( Aggregates.match( Filters.in( "operationType", "insert", "update", "replace", "delete", "drop", "rename", "dropDatabase", "invalidate" ) ) );
-		}
 		if (excludedCollections != null && ! excludedCollections.isEmpty())
 			pipeline.add( Aggregates.match( Filters.nin( "ns.coll", excludedCollections ) ) );
 		ChangeStreamPublisher<Document> publisher = pipeline.isEmpty() ? database.watch() : database.watch( pipeline );
-		publisher = switch (documentMode) {
-			case AUTO -> maxWireVersion >= 17 ? publisher.fullDocument( FullDocument.WHEN_AVAILABLE ) : publisher;
+		publisher = switch (effectiveDocumentMode) {
+			case AUTO -> throw new IllegalStateException( "AUTO change-stream document mode must be resolved before publisher creation" );
 			case DELTA -> publisher;
 			case POST_IMAGE_WHEN_AVAILABLE -> publisher.fullDocument( FullDocument.WHEN_AVAILABLE );
 			case PRE_POST_WHEN_AVAILABLE -> publisher
@@ -583,15 +596,7 @@ public final class ChangeStreamHub implements AutoCloseable {
 			publisher = publisher.resumeAfter( resumeToken );
 		else if (initialOperationTime != null)
 			publisher = publisher.startAtOperationTime( initialOperationTime );
-		if (! expanded)
-			return Flux.from( publisher );
-		return Flux.from( publisher.showExpandedEvents( true ) )
-			.onErrorResume( MongoCommandException.class, error -> {
-				// Stable API v1 strict mode rejects showExpandedEvents when opening the cursor.
-				if (error.getErrorCode() == 323)
-					return createPublisher( database, resumeToken, excludedCollections, initialOperationTime, maxWireVersion, false );
-				return Flux.error( error );
-			} );
+		return Flux.from( publisher );
 
 	}
 

@@ -344,32 +344,30 @@ class ReactiveMongoDslReservationMigrationSafetyIntegrationTest {
 	}
 
 	@Test
-	void nestedUpdatesStayLocalAndLiteralDottedKeysUseOneTargetedLookup() throws Exception {
-		Document hello = Mono.from( database.runCommand( new Document( "hello", 1 ) ) ).block( TIMEOUT );
-		org.junit.jupiter.api.Assumptions.assumeTrue( hello.getInteger( "maxWireVersion" ) >= 18, "path metadata requires MongoDB 6.1+" );
-		var collection = create( "dotted_keys" );
-		Mono.from( collection.insertOne( new Document( "_id", 1 )
-			.append( "active", true ).append( "bid", new Document( "price", 100 ) ).append( "padding", "x".repeat( 256 ) ) ) ).block( TIMEOUT );
+	void numericPathUpdatesUseMaterializedObjectOrArrayWithoutAnotherFind() throws Exception {
+		var collection = create( "numeric_path" );
+		Document item = new Document( "price", 100 ).append( "description", "x".repeat( 256 ) );
+		Mono.from( collection.insertMany( List.of(
+			new Document( "_id", 1 ).append( "items", new Document( "0", item ) ),
+			new Document( "_id", 2 ).append( "items", List.of( item ) )
+		) ) ).block( TIMEOUT );
+
 		BlockingQueue<ReservationDelta<Document>> received = new LinkedBlockingQueue<>();
 		try (var dsl = new ReactiveMongoDsl<String>( ignored -> context, ChangeStreamDocumentMode.DELTA )) {
-			var subscription = dsl.executeCustomClass( Document.class, "main", "dotted_keys" )
-				.fields( pair( "active", true ) ).end().findAll()
-				.reservationChangeStream().coalesce( Duration.ZERO ).deltas().subscribe( received::offer, streamError::set );
+			var subscription = dsl.executeCustomClass( Document.class, "main", "numeric_path" )
+				.fields().end().findAll().reservationChangeStream().coalesce( Duration.ZERO ).deltas()
+				.subscribe( received::offer, streamError::set );
 			try {
 				next( received, ReservationDeltaType.INITIAL );
-				int initialFinds = count( "find", "dotted_keys" );
-				var setLiteral = new Document( "$setField", new Document( "field", "bid.price" ).append( "input", "$$ROOT" ).append( "value", 200 ) );
-				Mono.from( collection.updateOne( Filters.eq( "_id", 1 ), List.of( new Document( "$replaceWith", setLiteral ) ) ) ).block( TIMEOUT );
-				Document added = next( received, ReservationDeltaType.UPDATED ).after();
-				assertEquals( 200, added.getInteger( "bid.price" ) );
-				assertEquals( 100, added.get( "bid", Document.class ).getInteger( "price" ) );
-				assertEquals( initialFinds + 1, count( "find", "dotted_keys" ) );
-
-				Mono.from( collection.updateOne( Filters.eq( "_id", 1 ), Updates.set( "bid.price", 300 ) ) ).block( TIMEOUT );
-				Document updated = next( received, ReservationDeltaType.UPDATED ).after();
-				assertEquals( 200, updated.getInteger( "bid.price" ) );
-				assertEquals( 300, updated.get( "bid", Document.class ).getInteger( "price" ) );
-				assertEquals( initialFinds + 1, count( "find", "dotted_keys" ) );
+				int initialFinds = count( "find", "numeric_path" );
+				Document expected = new Document( item ).append( "price", 200 );
+				for (int id : List.of( 1, 2 )) {
+					Mono.from( collection.updateOne( Filters.eq( "_id", id ), Updates.set( "items.0.price", 200 ) ) ).block( TIMEOUT );
+					Document after = next( received, ReservationDeltaType.UPDATED ).after();
+					assertEquals( id, after.getInteger( "_id" ) );
+					assertEquals( id == 1 ? new Document( "0", expected ) : List.of( expected ), after.get( "items" ) );
+				}
+				assertEquals( initialFinds, count( "find", "numeric_path" ) );
 			} finally {
 				subscription.dispose();
 			}
