@@ -7,8 +7,6 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.math.BigDecimal;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -84,20 +82,18 @@ class ReactiveMongoDslReservationMigrationSafetyIntegrationTest {
 	@BeforeAll
 	void connectToDedicatedTestServer() {
 
-		TestEnvironment environment = TestEnvironment.load();
-
-		if (! environment.isComplete()) {
-			if (Boolean.getBoolean( "mongo.integration.required" ))
-				throw new IllegalStateException( "TEST_CLUSTER_NAME, TEST_USERNAME, TEST_PASSWORD, and TEST_URL are required for mongoMigrationTest" );
-			org.junit.jupiter.api.Assumptions.assumeTrue( false, "MongoDB TEST_* environment variables are not configured" );
-
+		String uri = System.getenv( "MONGO_RESERVATION_TEST_URI" );
+		if (uri == null || uri.isBlank()) {
+			if (Boolean.getBoolean( "mongo.reservation.required" ))
+				throw new IllegalStateException( "MONGO_RESERVATION_TEST_URI is required for mongoReservationTest" );
+			org.junit.jupiter.api.Assumptions.assumeTrue( false, "MONGO_RESERVATION_TEST_URI is not configured" );
 		}
 
 		client = MongoClients
 			.create(
 				MongoClientSettings
 					.builder()
-					.applyConnectionString( new ConnectionString( environment.connectionString() ) )
+					.applyConnectionString( new ConnectionString( uri.trim() ) )
 					.addCommandListener( new CommandListener() {
 
 						@Override
@@ -348,6 +344,39 @@ class ReactiveMongoDslReservationMigrationSafetyIntegrationTest {
 	}
 
 	@Test
+	void nestedUpdatesStayLocalAndLiteralDottedKeysUseOneTargetedLookup() throws Exception {
+		Document hello = Mono.from( database.runCommand( new Document( "hello", 1 ) ) ).block( TIMEOUT );
+		org.junit.jupiter.api.Assumptions.assumeTrue( hello.getInteger( "maxWireVersion" ) >= 18, "path metadata requires MongoDB 6.1+" );
+		var collection = create( "dotted_keys" );
+		Mono.from( collection.insertOne( new Document( "_id", 1 )
+			.append( "active", true ).append( "bid", new Document( "price", 100 ) ).append( "padding", "x".repeat( 256 ) ) ) ).block( TIMEOUT );
+		BlockingQueue<ReservationDelta<Document>> received = new LinkedBlockingQueue<>();
+		try (var dsl = new ReactiveMongoDsl<String>( ignored -> context, ChangeStreamDocumentMode.DELTA )) {
+			var subscription = dsl.executeCustomClass( Document.class, "main", "dotted_keys" )
+				.fields( pair( "active", true ) ).end().findAll()
+				.reservationChangeStream().coalesce( Duration.ZERO ).deltas().subscribe( received::offer, streamError::set );
+			try {
+				next( received, ReservationDeltaType.INITIAL );
+				int initialFinds = count( "find", "dotted_keys" );
+				var setLiteral = new Document( "$setField", new Document( "field", "bid.price" ).append( "input", "$$ROOT" ).append( "value", 200 ) );
+				Mono.from( collection.updateOne( Filters.eq( "_id", 1 ), List.of( new Document( "$replaceWith", setLiteral ) ) ) ).block( TIMEOUT );
+				Document added = next( received, ReservationDeltaType.UPDATED ).after();
+				assertEquals( 200, added.getInteger( "bid.price" ) );
+				assertEquals( 100, added.get( "bid", Document.class ).getInteger( "price" ) );
+				assertEquals( initialFinds + 1, count( "find", "dotted_keys" ) );
+
+				Mono.from( collection.updateOne( Filters.eq( "_id", 1 ), Updates.set( "bid.price", 300 ) ) ).block( TIMEOUT );
+				Document updated = next( received, ReservationDeltaType.UPDATED ).after();
+				assertEquals( 200, updated.getInteger( "bid.price" ) );
+				assertEquals( 300, updated.get( "bid", Document.class ).getInteger( "price" ) );
+				assertEquals( initialFinds + 1, count( "find", "dotted_keys" ) );
+			} finally {
+				subscription.dispose();
+			}
+		}
+	}
+
+	@Test
 	void pageBoundaryDeletionRefreshesAndRefillsTheWindow() throws Exception {
 
 		MongoCollection<Document> collection = create( "live_page" );
@@ -508,45 +537,6 @@ class ReactiveMongoDslReservationMigrationSafetyIntegrationTest {
 		assertNotNull( value, "missing " + expected + " emission" );
 		assertEquals( expected, value.type() );
 		return value;
-
-	}
-
-	private record TestEnvironment(String clusterName, String username, String password, String url) {
-
-		static TestEnvironment load() {
-
-			return new TestEnvironment(
-				System.getenv( "TEST_CLUSTER_NAME" ),
-				System.getenv( "TEST_USERNAME" ),
-				System.getenv( "TEST_PASSWORD" ),
-				System.getenv( "TEST_URL" )
-			);
-
-		}
-
-		boolean isComplete() {
-
-			return clusterName != null && ! clusterName.isBlank() && username != null && ! username.isBlank() && password != null && ! password.isBlank() && url != null && ! url.isBlank();
-
-		}
-
-		String connectionString() {
-
-			String value = url.trim();
-			if (value.startsWith( "mongodb://" ) || value.startsWith( "mongodb+srv://" ))
-				return value;
-			String suffix = value.startsWith( "@" ) ? value : "@" + value;
-			return "mongodb+srv://" + encode( username ) + ":" + encode( password ) + suffix;
-
-		}
-
-		private static String encode(
-			String value
-		) {
-
-			return URLEncoder.encode( value, StandardCharsets.UTF_8 ).replace( "+", "%20" );
-
-		}
 
 	}
 

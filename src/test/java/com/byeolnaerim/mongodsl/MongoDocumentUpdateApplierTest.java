@@ -26,7 +26,8 @@ class MongoDocumentUpdateApplierTest {
 		UpdateDescription description = new UpdateDescription(
 			List.of( "profile.legacy" ),
 			updated,
-			List.of( new TruncatedArray( "tags", 2 ) )
+			List.of( new TruncatedArray( "tags", 2 ) ),
+			new BsonDocument()
 		);
 
 		var result = MongoDocumentUpdateApplier.apply( source, description );
@@ -37,6 +38,18 @@ class MongoDocumentUpdateApplierTest {
 		assertEquals( List.of( "a", "b" ), result.document().getList( "tags", String.class ) );
 		assertEquals( "before", source.getString( "content" ), "source snapshot must not be mutated" );
 
+	}
+
+	@Test
+	void dottedChangesWithoutPathMetadataRequireLookupEvenForNewFields() {
+		Document source = new Document( "bid", new Document( "price", 100 ) );
+		for (UpdateDescription change : List.of(
+			new UpdateDescription( List.of(), BsonDocument.parse( "{'bid.price': 200}" ) ),
+			new UpdateDescription( List.of( "bid.price" ), new BsonDocument() ),
+			new UpdateDescription( List.of(), new BsonDocument(), List.of( new TruncatedArray( "bid.items", 1 ) ) )
+		)) {
+			assertFalse( MongoDocumentUpdateApplier.apply( source, change ).applied() );
+		}
 	}
 
 	@Test

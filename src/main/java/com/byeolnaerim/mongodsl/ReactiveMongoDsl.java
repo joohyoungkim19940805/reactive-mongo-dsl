@@ -1461,7 +1461,7 @@ public class ReactiveMongoDsl<K> implements AutoCloseable {
 	}
 
 	private Mono<UpdateResult> update(
-		MongoExecutionContext executionContext, Class<?> entityClass, String explicitCollectionName, Bson filter, UpdateSpec updateSpec, boolean multi, boolean upsert, WriteConcern writeConcern, OperationTimeout timeout
+		MongoExecutionContext executionContext, Class<?> entityClass, String explicitCollectionName, Bson filter, UpdateSpec updateSpec, boolean multi, UpdateOptions options, WriteConcern writeConcern, OperationTimeout timeout
 	) {
 
 		return resolveCollection( executionContext, entityClass, explicitCollectionName )
@@ -1470,8 +1470,6 @@ public class ReactiveMongoDsl<K> implements AutoCloseable {
 				return executeWithSession(
 					executionContext,
 					session -> {
-						UpdateOptions options = new UpdateOptions().upsert( upsert );
-
 						if (updateSpec.isPipeline()) {
 							return multi
 								? target.updateMany( session, filter, updateSpec.pipeline, options )
@@ -1485,8 +1483,6 @@ public class ReactiveMongoDsl<K> implements AutoCloseable {
 
 					},
 					() -> {
-						UpdateOptions options = new UpdateOptions().upsert( upsert );
-
 						if (updateSpec.isPipeline()) {
 							return multi
 								? target.updateMany( filter, updateSpec.pipeline, options )
@@ -9997,6 +9993,23 @@ public class ReactiveMongoDsl<K> implements AutoCloseable {
 
 			}
 
+			/** Selects the first matching document in the specified order (MongoDB 8.0+). */
+			public AtomicUpdateTypedBuilder first(
+				Consumer<SortSpec<AtomicUpdateTypedBuilder>> spec
+			) {
+
+				AtomicUpdateTypedBuilder first = first();
+				SortSpec<AtomicUpdateTypedBuilder> sort = new SortSpec<>( first ) {
+					@Override
+					protected void apply() {
+						first.sort = isEmpty() ? null : this;
+					}
+				};
+				Objects.requireNonNull( spec, "spec" ).accept( sort );
+				return sort.end();
+
+			}
+
 			public AtomicUpdateTypedBuilder multi() {
 
 				return new AtomicUpdateTypedBuilder( AtomicUpdateMode.MULTI );
@@ -10013,6 +10026,8 @@ public class ReactiveMongoDsl<K> implements AutoCloseable {
 
 				private final AtomicUpdateMode mode;
 
+				private Bson sort;
+
 				protected AtomicUpdateTypedBuilder(
 													AtomicUpdateMode mode
 				) {
@@ -10023,13 +10038,13 @@ public class ReactiveMongoDsl<K> implements AutoCloseable {
 
 				public AtomicDocumentUpdateBuilder document() {
 
-					return new AtomicDocumentUpdateBuilder( mode );
+					return new AtomicDocumentUpdateBuilder( mode, sort );
 
 				}
 
 				public AtomicPipelineUpdateBuilder pipeline() {
 
-					return new AtomicPipelineUpdateBuilder( mode );
+					return new AtomicPipelineUpdateBuilder( mode, sort );
 
 				}
 
@@ -10056,12 +10071,23 @@ public class ReactiveMongoDsl<K> implements AutoCloseable {
 
 				protected final AtomicUpdateMode mode;
 
+				private final Bson sort;
+
 				protected final DocumentSpec doc = new DocumentSpec();
 
 				protected AtomicDocumentUpdateBuilder(
 														AtomicUpdateMode mode
 				) {
 
+					this( mode, null );
+
+				}
+
+				private AtomicDocumentUpdateBuilder(
+					AtomicUpdateMode mode, Bson sort
+				) {
+
+					this.sort = sort;
 					this.mode = Objects.requireNonNull( mode, "mode must not be null" );
 
 				}
@@ -10142,7 +10168,7 @@ public class ReactiveMongoDsl<K> implements AutoCloseable {
 
 					if (doc.isEmpty())
 						return Mono.error( new IllegalStateException( "No document update specified." ) );
-					return doExecute( mode, doc.build() );
+					return doExecute( mode, doc.build(), sort );
 
 				}
 
@@ -10241,12 +10267,15 @@ public class ReactiveMongoDsl<K> implements AutoCloseable {
 
 				private final AtomicUpdateMode mode;
 
+				private final Bson sort;
+
 				private final PipelineSpec pipe = new PipelineSpec();
 
 				private AtomicPipelineUpdateBuilder(
-													AtomicUpdateMode mode
+					AtomicUpdateMode mode, Bson sort
 				) {
 
+					this.sort = sort;
 					this.mode = Objects.requireNonNull( mode, "mode must not be null" );
 
 				}
@@ -10299,24 +10328,20 @@ public class ReactiveMongoDsl<K> implements AutoCloseable {
 
 					if (pipe.isEmpty())
 						return Mono.error( new IllegalStateException( "No pipeline update specified." ) );
-					return doExecute( mode, pipe.build() );
+					return doExecute( mode, pipe.build(), sort );
 
 				}
 
 			}
 
 			private Mono<UpdateResult> doExecute(
-				AtomicUpdateMode mode, UpdateSpec updateSpec
+				AtomicUpdateMode mode, UpdateSpec updateSpec, Bson sort
 			) {
 
 				return Mono.zip( executeClassMono, fieldBuilder.buildCriteria() ).flatMap( tuple -> {
 					Bson filter = tuple.getT2().orElseGet( Document::new );
-					return switch (mode) {
-						case UPSERT_ONE -> update( mongoExecutionContext, tuple.getT1(), collectionName, filter, updateSpec, false, true, writeConcern, operationTimeout );
-						case MULTI -> update( mongoExecutionContext, tuple.getT1(), collectionName, filter, updateSpec, true, false, writeConcern, operationTimeout );
-						case FIRST -> update( mongoExecutionContext, tuple.getT1(), collectionName, filter, updateSpec, false, false, writeConcern, operationTimeout );
-
-					};
+					UpdateOptions options = new UpdateOptions().upsert( mode == AtomicUpdateMode.UPSERT_ONE ).sort( sort );
+					return update( mongoExecutionContext, tuple.getT1(), collectionName, filter, updateSpec, mode == AtomicUpdateMode.MULTI, options, writeConcern, operationTimeout );
 
 				} );
 

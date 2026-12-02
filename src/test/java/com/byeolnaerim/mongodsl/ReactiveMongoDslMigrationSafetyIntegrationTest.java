@@ -464,6 +464,32 @@ class ReactiveMongoDslMigrationSafetyIntegrationTest {
 		assertEquals(4, raw.get("retryCount", Number.class).intValue());
 	}
 
+	@Test
+	void sortedFirstChoosesOneDocumentForDocumentAndPipelineUpdates() {
+		Document hello = Mono.from(mongoDatabase.runCommand(new Document("hello", 1))).block();
+		org.junit.jupiter.api.Assumptions.assumeTrue(hello.getInteger("maxWireVersion") >= 25, "updateOne sort requires MongoDB 8.0+");
+		var collection = mongoDatabase.getCollection(DRIVER_COLLECTION);
+		Mono.from(collection.insertMany(List.of(
+			new Document("_id", 1).append("createdAt", 20),
+			new Document("_id", 2).append("createdAt", 10),
+			new Document("_id", 3).append("createdAt", 10)
+		))).block();
+		var updates = mongoDsl.executeCustomClass(Document.class, TestMongo.DRIVER, DRIVER_COLLECTION)
+			.fields().end().atomicUpdate();
+		var oldest = updates.first(sort -> sort.asc("createdAt").desc("id"));
+		var newest = updates.first(sort -> sort.desc("createdAt"));
+
+		assertEquals(1, oldest.document().set("selected", "oldest").execute().block().getModifiedCount());
+		assertEquals(1, mongoDsl.getTxJob(TestMongo.DRIVER,
+			() -> newest.pipeline().set("selected", "newest").execute()
+		).block().getModifiedCount());
+
+		List<Document> rows = Flux.from(collection.find().sort(Sorts.ascending("_id"))).collectList().block();
+		assertEquals("newest", rows.get(0).getString("selected"));
+		assertFalse(rows.get(1).containsKey("selected"));
+		assertEquals("oldest", rows.get(2).getString("selected"));
+	}
+
 	// findAll/aggregation 경로에서 물리 필드 기준 sort, paging, projection 결과가 일관되게 유지되는지 검증한다.
 	@Test
 	void findAllAndAggregationPreservePhysicalSortPagingAndProjection() {

@@ -37,44 +37,38 @@ public final class MongoDocumentUpdateApplier {
 	public static ApplyResult apply(
 		Document source, UpdateDescription description
 	) {
+		Set<String> fields = changedFields( description );
 		if (source == null || description == null)
-			return new ApplyResult( false, source, changedFields( description ) );
-		/*
-		 * MongoDB 6.1+ can report disambiguatedPaths when an update path such as a.0
-		 * could mean either an array index or a literal document key. Guessing here could
-		 * silently corrupt the materialized snapshot, so let the reservation perform the
-		 * targeted _id lookup instead.
-		 */
-		if (description.getDisambiguatedPaths() != null && ! description.getDisambiguatedPaths().isEmpty())
-			return new ApplyResult( false, source, changedFields( description ) );
-		/*
-		 * Numeric path segments can be array indexes or literal document keys, and array $unset
-		 * semantics do not equal List.remove(index). Use the targeted _id lookup instead of
-		 * guessing whenever an ordinary updated/removed path contains such a segment.
-		 */
-		if (changedFields( description ).stream().anyMatch( MongoDocumentUpdateApplier::containsNumericPathSegment ))
-			return new ApplyResult( false, source, changedFields( description ) );
+			return new ApplyResult( false, source, fields );
+		var paths = description.getDisambiguatedPaths();
+		// An empty map confirms ordinary paths. Without metadata, a dot may be part of a literal key.
+		if (paths != null && ! paths.isEmpty())
+			return new ApplyResult( false, source, fields );
+		for (String field : fields) {
+			if ((paths == null && field.contains( "." )) || containsNumericPathSegment( field ))
+				return new ApplyResult( false, source, fields );
+		}
 		Document copy = MongoDocumentSupport.copy( source );
 		try {
 			if (description.getUpdatedFields() != null) {
 				Document updates = MongoBsonSupport.toDocument( description.getUpdatedFields() );
 				for (Map.Entry<String, Object> entry : updates.entrySet())
 					if (! setPath( copy, entry.getKey(), MongoDocumentSupport.copyValue( entry.getValue() ) ))
-						return new ApplyResult( false, source, changedFields( description ) );
+						return new ApplyResult( false, source, fields );
 			}
 			if (description.getRemovedFields() != null) {
 				for (String field : description.getRemovedFields())
 					if (! removePath( copy, field ))
-						return new ApplyResult( false, source, changedFields( description ) );
+						return new ApplyResult( false, source, fields );
 			}
 			if (description.getTruncatedArrays() != null) {
 				for (TruncatedArray truncated : description.getTruncatedArrays())
 					if (! truncateArray( copy, truncated.getField(), truncated.getNewSize() ))
-						return new ApplyResult( false, source, changedFields( description ) );
+						return new ApplyResult( false, source, fields );
 			}
-			return new ApplyResult( true, copy, changedFields( description ) );
+			return new ApplyResult( true, copy, fields );
 		} catch (RuntimeException ignored) {
-			return new ApplyResult( false, source, changedFields( description ) );
+			return new ApplyResult( false, source, fields );
 		}
 	}
 
